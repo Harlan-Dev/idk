@@ -12,12 +12,26 @@ local CACHE_VERSION  = "scripts/WinProxy_Version.cache"
 -- LOADER : Helpers
 -- ==========================================
 
+-- sol2 exposes overloaded C++ functions (e.g. MakeRequest) as callable userdata,
+-- so type(x) == "function" is not enough to detect an available API.
+local function IsCallable(fn)
+    local t = type(fn)
+    if t == "function" then return true end
+    if t == "userdata" or t == "table" then
+        local okMeta, mt = pcall(getmetatable, fn)
+        if okMeta and type(mt) == "table" and mt.__call ~= nil then return true end
+        -- Some sol2 builds hide the metatable: treat bound userdata as callable
+        return t == "userdata"
+    end
+    return false
+end
+
 local function LoaderLog(msg)
     pcall(LogToConsole, "`c[WinProxy Loader]: `w" .. tostring(msg))
 end
 
 local function ResolvePath(path)
-    if type(GetAbsolutePath) == "function" then
+    if IsCallable(GetAbsolutePath) then
         local ok, abs = pcall(GetAbsolutePath, path)
         if ok and type(abs) == "string" and abs ~= "" then return abs end
     end
@@ -47,18 +61,17 @@ local function Trim(s)
 end
 
 local function HashText(text)
-    if type(sha256) ~= "function" or type(text) ~= "string" then return nil end
+    if not IsCallable(sha256) or type(text) ~= "string" then return nil end
     local ok, h = pcall(sha256, text)
     if ok and type(h) == "string" then return h:lower() end
     return nil
 end
 
--- GET request with cache-busting. Returns body string, or nil + error message.
-local function HttpGet(url)
-    if type(MakeRequest) ~= "function" then return nil, "MakeRequest is not available" end
-    local sep = url:find("?", 1, true) and "&" or "?"
-    local fullUrl = url .. sep .. "t=" .. tostring(os.time())
-    local ok, resp = pcall(MakeRequest, fullUrl, "GET")
+-- Method 1: BotHax MakeRequest (not available on every B'INTERNAL build)
+local function HttpGetMakeRequest(fullUrl)
+    local requestFn = MakeRequest
+    if requestFn == nil then return nil, "MakeRequest is not available" end
+    local ok, resp = pcall(requestFn, fullUrl, "GET")
     if not ok then return nil, tostring(resp) end
     if type(resp) == "table" then
         if resp.error == true then return nil, tostring(resp.content or "request error") end
@@ -68,6 +81,55 @@ local function HttpGet(url)
     end
     if type(resp) ~= "string" or resp == "" then return nil, "empty response" end
     return resp
+end
+
+-- Method 2: Windows curl.exe through io.popen (built into Windows 10 1803+ / Windows 11)
+local CURL_TEMP_FILE = "scripts/WinProxy_Download.tmp"
+
+local function HttpGetCurl(fullUrl)
+    if type(io) ~= "table" or not IsCallable(io.popen) then
+        return nil, "io.popen is not available"
+    end
+    local tempPath = ResolvePath(CURL_TEMP_FILE)
+    pcall(os.remove, tempPath)
+
+    -- Strip quotes so the URL/path can never break out of the command string
+    local safeUrl = tostring(fullUrl):gsub('"', "")
+    local safePath = tostring(tempPath):gsub('"', "")
+    local cmd = 'curl.exe -s -S -L --fail --ssl-no-revoke --max-time 30 -o "' .. safePath .. '" "' .. safeUrl .. '" 2>&1'
+
+    local okOpen, pipe = pcall(io.popen, cmd, "r")
+    if not okOpen or not pipe then return nil, "failed to start curl.exe" end
+    local okRead, output = pcall(function() return pipe:read("a") end)
+    local okClose, closeOk, _, exitCode = pcall(function() return pipe:close() end)
+
+    local body = ReadCache(CURL_TEMP_FILE)
+    pcall(os.remove, tempPath)
+
+    if okClose and closeOk == nil and exitCode ~= nil and exitCode ~= 0 then
+        local errText = (okRead and type(output) == "string" and output ~= "") and output:gsub("%s+$", "") or ("exit code " .. tostring(exitCode))
+        return nil, "curl: " .. errText
+    end
+    if type(body) ~= "string" or body == "" then
+        local errText = (okRead and type(output) == "string" and output ~= "") and output:gsub("%s+$", "") or "empty response"
+        return nil, "curl: " .. errText
+    end
+    return body
+end
+
+-- GET request with cache-busting. Tries MakeRequest first, then curl.exe.
+-- Returns body string, or nil + error message.
+local function HttpGet(url)
+    local sep = url:find("?", 1, true) and "&" or "?"
+    local fullUrl = url .. sep .. "t=" .. tostring(os.time())
+
+    local body, errMake = HttpGetMakeRequest(fullUrl)
+    if body then return body end
+
+    local bodyCurl, errCurl = HttpGetCurl(fullUrl)
+    if bodyCurl then return bodyCurl end
+
+    return nil, tostring(errMake) .. " / " .. tostring(errCurl)
 end
 
 local function ParseManifest(text)
@@ -145,7 +207,7 @@ end
 -- ==========================================
 
 local function LoadProtectedProxy()
-    if type(DecodeFunction) ~= "function" or type(b64decode) ~= "function" then
+    if not IsCallable(DecodeFunction) or not IsCallable(b64decode) then
         LoaderLog("`4This script requires Bothax (Lua 5.4.8)!")
         return
     end
@@ -163,7 +225,7 @@ local function LoadProtectedProxy()
     end
 
     local okDecode, mainFn, decodeErr = pcall(DecodeFunction, rawPayload)
-    if not okDecode or type(mainFn) ~= "function" then
+    if not okDecode or not IsCallable(mainFn) then
         LoaderLog("`4Decode failed: " .. tostring(decodeErr or mainFn))
         return
     end
@@ -174,4 +236,15 @@ local function LoadProtectedProxy()
     end
 end
 
-LoadProtectedProxy()
+-- On B'INTERNAL, MakeRequest is only exposed inside threads (RunThread),
+-- so the whole update + load flow runs in a thread when available.
+if IsCallable(RunThread) then
+    RunThread(function()
+        local okLoad, loadErr = pcall(LoadProtectedProxy)
+        if not okLoad then
+            LoaderLog("`4Loader error: " .. tostring(loadErr))
+        end
+    end)
+else
+    LoadProtectedProxy()
+end
