@@ -1,12 +1,19 @@
 -- ==========================================
--- WINPROXY : Auto-Update Loader (Bothax Native)
+-- WINPROXY : Online Loader (Bothax Native)
 -- ==========================================
+-- Runs the latest WinProxy build straight from the update host, in memory.
+-- The script itself is never saved to disk: no cache, no temp files. An internet connection is needed on every run
+-- (the UID whitelist is on the same host, so an offline copy would not work anyway).
 
-local LOADER_VERSION = 1
+local LOADER_VERSION = 2
 local MANIFEST_URL   = "https://raw.githubusercontent.com/Harlan-Dev/idk/main/winproxy.version"
 local PAYLOAD_URL    = "https://raw.githubusercontent.com/Harlan-Dev/idk/main/winproxy.payload"
-local CACHE_PAYLOAD  = "scripts/WinProxy_Payload.cache"
-local CACHE_VERSION  = "scripts/WinProxy_Version.cache"
+
+-- Files written by older loaders, removed once so they do not pile up
+local OLD_FILES = {
+    "WinProxy_Payload.cache", "WinProxy_Version.cache", "WinProxy_Download.tmp",
+    "scripts/WinProxy_Payload.cache", "scripts/WinProxy_Version.cache", "scripts/WinProxy_Download.tmp",
+}
 
 -- ==========================================
 -- LOADER : Helpers
@@ -38,26 +45,53 @@ local function ResolvePath(path)
     return path
 end
 
-local function ReadCache(path)
-    local okOpen, file = pcall(io.open, ResolvePath(path), "rb")
+local function RemoveOldFiles()
+    if type(os) ~= "table" or not IsCallable(os.remove) then return end
+    for _, rel in ipairs(OLD_FILES) do
+        pcall(os.remove, ResolvePath(rel))
+    end
+end
+
+-- Config of older builds lives in the scripts folder: move it to the Growtopia folder.
+-- The "ConfigVersion=2" tag on the first line tells WinProxy the root file is the real config.
+local CONFIG_NAME = "WinCommunity_Config.txt"
+local CONFIG_TAG  = "ConfigVersion=2"
+
+local function ReadFile(path)
+    local okOpen, file = pcall(io.open, path, "rb")
     if not okOpen or not file then return nil end
     local okRead, data = pcall(function() return file:read("a") end)
     pcall(function() file:close() end)
-    if okRead and type(data) == "string" and data ~= "" then return data end
+    if okRead and type(data) == "string" then return data end
     return nil
 end
 
-local function WriteCache(path, data)
-    local okOpen, file = pcall(io.open, ResolvePath(path), "wb")
-    if not okOpen or not file then return false end
-    local okWrite = pcall(function() file:write(data) end)
-    pcall(function() file:close() end)
-    return okWrite
-end
+local function MoveOldConfig()
+    local oldPath  = ResolvePath("scripts/" .. CONFIG_NAME)
+    local rootPath = ResolvePath(CONFIG_NAME)
+    local oldData = ReadFile(oldPath)
+    if not oldData or oldData == "" then return end
 
-local function Trim(s)
-    if type(s) ~= "string" then return nil end
-    return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+    -- Root already holds a config saved by the new WinProxy: it is newer, the old copy is not needed
+    local rootData = ReadFile(rootPath)
+    if rootData and rootData:sub(1, 64):find(CONFIG_TAG, 1, true) then
+        if type(os) == "table" and IsCallable(os.remove) then pcall(os.remove, oldPath) end
+        return
+    end
+
+    if not oldData:sub(1, 64):find(CONFIG_TAG, 1, true) then
+        oldData = CONFIG_TAG .. "\n" .. oldData
+    end
+    local okOpen, file = pcall(io.open, rootPath, "wb")
+    if not okOpen or not file then return end
+    local okWrite = pcall(function() file:write(oldData) end)
+    pcall(function() file:close() end)
+
+    -- Remove the old copy only when the new one was written in full
+    if okWrite and ReadFile(rootPath) == oldData then
+        if type(os) == "table" and IsCallable(os.remove) then pcall(os.remove, oldPath) end
+        LoaderLog("`2Config moved to the Growtopia folder.")
+    end
 end
 
 local function HashText(text)
@@ -67,11 +101,14 @@ local function HashText(text)
     return nil
 end
 
--- Method 1: BotHax MakeRequest (not available on every B'INTERNAL build)
-local function HttpGetMakeRequest(fullUrl)
-    local requestFn = MakeRequest
-    if requestFn == nil then return nil, "MakeRequest is not available" end
-    local ok, resp = pcall(requestFn, fullUrl, "GET")
+-- GET request into memory through BotHax MakeRequest, with cache-busting.
+-- Returns body string, or nil + error message.
+local function HttpGet(url)
+    if MakeRequest == nil then return nil, "MakeRequest is not available on this executor" end
+    local sep = url:find("?", 1, true) and "&" or "?"
+    local fullUrl = url .. sep .. "t=" .. tostring(os.time())
+
+    local ok, resp = pcall(MakeRequest, fullUrl, "GET")
     if not ok then return nil, tostring(resp) end
     if type(resp) == "table" then
         if resp.error == true then return nil, tostring(resp.content or "request error") end
@@ -81,55 +118,6 @@ local function HttpGetMakeRequest(fullUrl)
     end
     if type(resp) ~= "string" or resp == "" then return nil, "empty response" end
     return resp
-end
-
--- Method 2: Windows curl.exe through io.popen (built into Windows 10 1803+ / Windows 11)
-local CURL_TEMP_FILE = "scripts/WinProxy_Download.tmp"
-
-local function HttpGetCurl(fullUrl)
-    if type(io) ~= "table" or not IsCallable(io.popen) then
-        return nil, "io.popen is not available"
-    end
-    local tempPath = ResolvePath(CURL_TEMP_FILE)
-    pcall(os.remove, tempPath)
-
-    -- Strip quotes so the URL/path can never break out of the command string
-    local safeUrl = tostring(fullUrl):gsub('"', "")
-    local safePath = tostring(tempPath):gsub('"', "")
-    local cmd = 'curl.exe -s -S -L --fail --ssl-no-revoke --max-time 30 -o "' .. safePath .. '" "' .. safeUrl .. '" 2>&1'
-
-    local okOpen, pipe = pcall(io.popen, cmd, "r")
-    if not okOpen or not pipe then return nil, "failed to start curl.exe" end
-    local okRead, output = pcall(function() return pipe:read("a") end)
-    local okClose, closeOk, _, exitCode = pcall(function() return pipe:close() end)
-
-    local body = ReadCache(CURL_TEMP_FILE)
-    pcall(os.remove, tempPath)
-
-    if okClose and closeOk == nil and exitCode ~= nil and exitCode ~= 0 then
-        local errText = (okRead and type(output) == "string" and output ~= "") and output:gsub("%s+$", "") or ("exit code " .. tostring(exitCode))
-        return nil, "curl: " .. errText
-    end
-    if type(body) ~= "string" or body == "" then
-        local errText = (okRead and type(output) == "string" and output ~= "") and output:gsub("%s+$", "") or "empty response"
-        return nil, "curl: " .. errText
-    end
-    return body
-end
-
--- GET request with cache-busting. Tries MakeRequest first, then curl.exe.
--- Returns body string, or nil + error message.
-local function HttpGet(url)
-    local sep = url:find("?", 1, true) and "&" or "?"
-    local fullUrl = url .. sep .. "t=" .. tostring(os.time())
-
-    local body, errMake = HttpGetMakeRequest(fullUrl)
-    if body then return body end
-
-    local bodyCurl, errCurl = HttpGetCurl(fullUrl)
-    if bodyCurl then return bodyCurl end
-
-    return nil, tostring(errMake) .. " / " .. tostring(errCurl)
 end
 
 local function ParseManifest(text)
@@ -143,62 +131,37 @@ local function ParseManifest(text)
 end
 
 -- ==========================================
--- LOADER : Update Check
+-- LOADER : Fetch
 -- ==========================================
 
--- Returns the Base64 payload (latest when possible, cached as fallback), or nil + reason
+-- Returns the latest Base64 payload, or nil + reason
 local function GetPayload()
-    local cachedPayload = ReadCache(CACHE_PAYLOAD)
-    local cachedVersion = Trim(ReadCache(CACHE_VERSION)) or "none"
-
-    local function UseCache(reason)
-        if cachedPayload then
-            LoaderLog("`9" .. reason .. " `wUsing cached build `e" .. cachedVersion)
-            return cachedPayload
-        end
-        return nil, reason .. " No cached build available."
-    end
-
     local manifestText, manifestErr = HttpGet(MANIFEST_URL)
     if not manifestText then
-        return UseCache("Update server unreachable (" .. tostring(manifestErr) .. ").")
+        return nil, "Cannot reach the WinProxy server (" .. tostring(manifestErr) .. "). Check your internet and try again."
     end
 
     local manifest = ParseManifest(manifestText)
-    local remoteVersion = manifest.version
+    local remoteVersion = manifest.version or "?"
     local remoteHash = manifest.sha256 and manifest.sha256:lower() or nil
-    if not remoteVersion or not remoteHash then
-        return UseCache("Invalid update manifest.")
-    end
 
     local minLoader = tonumber(manifest.min_loader) or 0
     if minLoader > LOADER_VERSION then
         return nil, "This loader is outdated! Please download the newest WinProxy Loader."
     end
 
-    if cachedPayload and cachedVersion == remoteVersion and HashText(cachedPayload) == remoteHash then
-        LoaderLog("`2Up to date `w(version `e" .. remoteVersion .. "`w)")
-        return cachedPayload
-    end
-
-    LoaderLog("`9Downloading update `e" .. remoteVersion .. "`9...")
     local payload, payloadErr = HttpGet(PAYLOAD_URL)
     if not payload then
-        return UseCache("Download failed (" .. tostring(payloadErr) .. ").")
+        return nil, "Download failed (" .. tostring(payloadErr) .. "). Try again."
     end
     payload = payload:gsub("%s+", "")
 
     local gotHash = HashText(payload)
-    if gotHash and gotHash ~= remoteHash then
-        return UseCache("Downloaded file is corrupted (hash mismatch).")
+    if remoteHash and gotHash and gotHash ~= remoteHash then
+        return nil, "Downloaded build is incomplete (hash mismatch). Try again in a few minutes."
     end
 
-    if WriteCache(CACHE_PAYLOAD, payload) then
-        WriteCache(CACHE_VERSION, remoteVersion)
-    else
-        LoaderLog("`4Could not save cache file. `wUpdate will be downloaded again next time.")
-    end
-    LoaderLog("`2Updated to version `e" .. remoteVersion)
+    LoaderLog("`2Loaded version `e" .. remoteVersion)
     return payload
 end
 
@@ -211,6 +174,9 @@ local function LoadProtectedProxy()
         LoaderLog("`4This script requires Bothax (Lua 5.4.8)!")
         return
     end
+
+    pcall(RemoveOldFiles)
+    pcall(MoveOldConfig)
 
     local payloadB64, payloadErr = GetPayload()
     if not payloadB64 then
@@ -237,7 +203,7 @@ local function LoadProtectedProxy()
 end
 
 -- On B'INTERNAL, MakeRequest is only exposed inside threads (RunThread),
--- so the whole update + load flow runs in a thread when available.
+-- so the whole fetch + load flow runs in a thread when available.
 if IsCallable(RunThread) then
     RunThread(function()
         local okLoad, loadErr = pcall(LoadProtectedProxy)
