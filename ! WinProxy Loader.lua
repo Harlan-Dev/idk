@@ -162,7 +162,7 @@ local function GetPayload()
     end
 
     LoaderLog("`2Loaded version `e" .. remoteVersion)
-    return payload
+    return payload, remoteVersion
 end
 
 -- ==========================================
@@ -178,11 +178,13 @@ local function LoadProtectedProxy()
     pcall(RemoveOldFiles)
     pcall(MoveOldConfig)
 
-    local payloadB64, payloadErr = GetPayload()
+    local payloadB64, payloadInfo = GetPayload()
     if not payloadB64 then
-        LoaderLog("`4" .. tostring(payloadErr))
+        LoaderLog("`4" .. tostring(payloadInfo))
         return
     end
+    -- Shown in the WinProxy menu footer
+    pcall(rawset, _G, "WINPROXY_VERSION", payloadInfo)
 
     local okB64, rawPayload = pcall(b64decode, payloadB64)
     if not okB64 or type(rawPayload) ~= "string" then
